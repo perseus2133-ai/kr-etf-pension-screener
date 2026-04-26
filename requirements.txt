@@ -1,0 +1,8 @@
+streamlit
+pandas
+numpy
+finance-datareader
+plotly
+beautifulsoup4
+requests
+lxml
