@@ -1,7 +1,7 @@
 """한국 ETF 연금계좌 추천 Streamlit 앱.
 
-KRX 전체 ETF를 전수 조사하여 가중치 기반 스코어링으로
-연금계좌에 적합한 종목을 추천한다.
+KRX 전체 ETF를 전수 조사하여 장기 지표(3Y CAGR/MDD) + 섹터 전망 가중치
+기반 스코어링으로 연금계좌에 적합한 종목을 추천한다.
 """
 
 from __future__ import annotations
@@ -29,6 +29,48 @@ SECTOR_KEYWORDS = [
 REQUEST_TIMEOUT = 10
 SECTOR_BONUS_PER_HIT = 5
 MAX_SECTOR_BONUS = 15
+LOOKBACK_DAYS = 365 * 3 + 5  # 약 3년치 가격 데이터
+
+# ETF를 자동 분류하기 위한 섹터 규칙 (위에서부터 우선 매칭)
+SECTOR_RULES: list[tuple[str, list[str]]] = [
+    ('반도체/AI/HBM',  ['HBM', '반도체', 'AI', '인공지능', 'SOC', '데이터센터']),
+    ('전력/원전/SMR', ['SMR', '원전', '원자력', '전력']),
+    ('방산/우주',     ['방산', '우주', '항공']),
+    ('로봇/자동화',   ['로봇', '자동화', '메카트로닉스']),
+    ('2차전지/배터리', ['2차전지', '배터리', '리튬', 'K-배터리', '전기차']),
+    ('바이오/헬스케어', ['바이오', '헬스케어', '제약', '의료']),
+    ('IT/플랫폼/게임', ['플랫폼', '인터넷', '게임', '미디어', '엔터', '메타버스', 'IT']),
+    ('금융/은행',      ['은행', '증권', '보험', '금융']),
+    ('자동차/모빌리티', ['자동차', '모빌리티']),
+    ('부동산/리츠',    ['리츠', '부동산', 'REIT']),
+    ('채권/금리',      ['채권', '국채', '회사채', 'KOFR', '단기채', '장기채']),
+    ('배당/인컴',      ['배당', '인컴', '커버드콜']),
+    ('원자재/금',      ['금속', '구리', '농산물', '원유', '에너지', '원자재', '골드', '금현물']),
+    ('해외(미국/선진)', ['S&P', '나스닥', '미국', '다우', '선진국', '글로벌']),
+    ('해외(중국/신흥)', ['중국', '차이나', '인도', '베트남', '신흥', '아시아', '일본']),
+    ('광범위지수(국내)', ['200', 'KOSPI', '코스피', 'KRX', '코스닥', 'KODEX TOP', 'TIGER TOP']),
+]
+
+# 섹터별 3~4년 디폴트 전망 (1=매우 부정 ~ 5=매우 긍정). 사이드바에서 사용자가 조정.
+DEFAULT_SECTOR_OUTLOOK: dict[str, int] = {
+    '반도체/AI/HBM': 5,
+    '전력/원전/SMR': 5,
+    '방산/우주': 4,
+    '로봇/자동화': 4,
+    '2차전지/배터리': 2,
+    '바이오/헬스케어': 3,
+    'IT/플랫폼/게임': 3,
+    '금융/은행': 3,
+    '자동차/모빌리티': 3,
+    '부동산/리츠': 3,
+    '채권/금리': 3,
+    '배당/인컴': 3,
+    '원자재/금': 4,
+    '해외(미국/선진)': 4,
+    '해외(중국/신흥)': 3,
+    '광범위지수(국내)': 3,
+    '기타': 3,
+}
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -60,40 +102,71 @@ def fetch_etf_list() -> pd.DataFrame:
     )
 
 
-def fetch_price_metrics(symbol: str, start: str, end: str) -> tuple[float, float]:
-    """종목별 1년 수익률(%)과 연간 변동성(%)을 계산한다.
+def fetch_price_metrics(symbol: str, start: str, end: str) -> dict:
+    """장기 가격 지표를 한 번에 계산한다.
 
-    실패 시 ``(np.nan, np.nan)`` 반환.
+    반환 키: ``return_1y``, ``cagr_3y``, ``volatility``, ``mdd``.
+    데이터 부족·오류 시 해당 키는 ``np.nan``.
     """
+    nan_result = {
+        'return_1y': np.nan,
+        'cagr_3y': np.nan,
+        'volatility': np.nan,
+        'mdd': np.nan,
+    }
     try:
         df = fdr.DataReader(symbol, start, end)
     except Exception:  # noqa: BLE001
-        return np.nan, np.nan
+        return nan_result
 
     if df is None or df.empty or 'Close' not in df.columns or len(df) < 30:
-        return np.nan, np.nan
+        return nan_result
 
-    first = df['Close'].iloc[0]
-    last = df['Close'].iloc[-1]
-    if pd.isna(first) or pd.isna(last) or first <= 0:
-        return np.nan, np.nan
+    close = df['Close'].dropna()
+    if len(close) < 30 or close.iloc[0] <= 0:
+        return nan_result
 
-    ret = (last / first - 1) * 100
-    daily = df['Close'].pct_change().dropna()
-    if len(daily) < 2:
-        return float(ret), np.nan
-    vol = daily.std() * np.sqrt(252) * 100
-    return float(ret), float(vol)
+    # 전체 기간 CAGR (실제 보유 기간 기준 연환산)
+    days = (close.index[-1] - close.index[0]).days
+    years = days / 365.25
+    cagr = np.nan
+    if years >= 0.8 and close.iloc[0] > 0:
+        cagr = ((close.iloc[-1] / close.iloc[0]) ** (1 / years) - 1) * 100
+
+    # 1년 수익률 (1년 전 데이터가 있을 때만)
+    one_year_ago = close.index[-1] - pd.Timedelta(days=365)
+    close_1y = close[close.index >= one_year_ago]
+    ret_1y = np.nan
+    if len(close_1y) > 30 and close_1y.iloc[0] > 0:
+        ret_1y = (close_1y.iloc[-1] / close_1y.iloc[0] - 1) * 100
+
+    # 변동성 (전체 기간)
+    daily = close.pct_change().dropna()
+    vol = np.nan
+    if len(daily) > 30:
+        vol = daily.std() * np.sqrt(252) * 100
+
+    # 최대낙폭 (Max Drawdown)
+    rolling_max = close.cummax()
+    drawdown = (close - rolling_max) / rolling_max
+    mdd = abs(drawdown.min()) * 100 if len(drawdown) > 0 else np.nan
+
+    return {
+        'return_1y': float(ret_1y) if not pd.isna(ret_1y) else np.nan,
+        'cagr_3y': float(cagr) if not pd.isna(cagr) else np.nan,
+        'volatility': float(vol) if not pd.isna(vol) else np.nan,
+        'mdd': float(mdd) if not pd.isna(mdd) else np.nan,
+    }
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_all_price_metrics(symbols: tuple[str, ...]) -> pd.DataFrame:
-    """전체 종목 가격 지표를 수집한다 (진행률 표시).
+    """전체 종목 장기 가격 지표를 수집한다 (진행률 표시).
 
     캐시되므로 1시간 동안 재호출 시 즉시 반환.
     """
     end = datetime.today()
-    start = end - timedelta(days=365)
+    start = end - timedelta(days=LOOKBACK_DAYS)
     start_s = start.strftime('%Y-%m-%d')
     end_s = end.strftime('%Y-%m-%d')
 
@@ -101,8 +174,8 @@ def fetch_all_price_metrics(symbols: tuple[str, ...]) -> pd.DataFrame:
     progress = st.progress(0.0, text="ETF 가격 데이터 수집 중... (최초 실행 시 수 분 소요)")
     total = len(symbols)
     for i, sym in enumerate(symbols, start=1):
-        ret, vol = fetch_price_metrics(sym, start_s, end_s)
-        rows.append({'symbol': sym, 'return_1y': ret, 'volatility': vol})
+        metrics = fetch_price_metrics(sym, start_s, end_s)
+        rows.append({'symbol': sym, **metrics})
         if i % 5 == 0 or i == total:
             progress.progress(i / total, text=f"가격 데이터 수집 중... ({i}/{total})")
     progress.empty()
@@ -113,9 +186,7 @@ def fetch_all_price_metrics(symbols: tuple[str, ...]) -> pd.DataFrame:
 def fetch_ter_dividend_map() -> dict:
     """네이버 금융 ETF 페이지에서 총보수/분배금 수익률을 수집한다.
 
-    네이버 ETF 리스트 API/페이지는 TER을 직접 노출하지 않는 경우가 많다.
-    실패 시 빈 dict를 반환하고, 호출부에서 NaN 처리한다.
-    모든 외부 호출은 try-except + 타임아웃으로 보호된다.
+    실패 시 빈 dict 반환. 호출부에서 NaN 처리.
     """
     out: dict[str, dict[str, float]] = {}
 
@@ -157,11 +228,19 @@ def fetch_ter_dividend_map() -> dict:
     return out
 
 
-def calculate_sector_bonus(name: str) -> int:
-    """종목명에 2026년 주도 섹터 키워드 매칭 시 가산점을 계산한다.
+def classify_sector(name: str) -> str:
+    """ETF 종목명을 ``SECTOR_RULES`` 기반으로 섹터에 자동 분류한다."""
+    if not isinstance(name, str):
+        return '기타'
+    for sector, keywords in SECTOR_RULES:
+        for kw in keywords:
+            if kw in name:
+                return sector
+    return '기타'
 
-    매칭 1회당 ``SECTOR_BONUS_PER_HIT``점, 최대 ``MAX_SECTOR_BONUS``점.
-    """
+
+def calculate_sector_bonus(name: str) -> int:
+    """종목명에 2026년 주도 섹터 키워드 매칭 시 가산점을 계산한다."""
     if not isinstance(name, str):
         return 0
     hits = sum(1 for kw in SECTOR_KEYWORDS if kw in name)
@@ -189,13 +268,21 @@ def compute_scores(
     w_growth: float,
     w_stability: float,
     w_dividend: float,
-    apply_sector_bonus: bool,
+    apply_keyword_bonus: bool,
+    apply_outlook: bool,
+    sector_outlook: dict[str, int],
+    outlook_weight: float,
 ) -> pd.DataFrame:
-    """가중치 기반 스코어링 알고리즘을 적용한다.
+    """가중치 + 섹터 전망 기반 스코어링.
 
-    Score = 정규화수익률·w_g + (100 - 정규화변동성)·w_s
-            + 정규화배당·w_d - 정규화총보수·0.2
-    가중치는 합이 1이 되도록 정규화된다.
+    성장성: 3Y CAGR (없으면 1Y 수익률로 폴백)
+    안정성: (100 - 변동성) 와 (100 - MDD) 평균
+    배당: 분배금 수익률 (없으면 0)
+    비용: -총보수 × 0.2
+
+    추가 가산:
+      - 키워드 가산점: 종목명 매칭 시 +5/매칭, 최대 +15
+      - 섹터 전망 가산점: ``(전망점수 - 3) × outlook_weight``
     """
     df = df.copy()
     total_w = w_growth + w_stability + w_dividend
@@ -205,25 +292,45 @@ def compute_scores(
     w_s = w_stability / total_w
     w_d = w_dividend / total_w
 
-    norm_ret = normalize_minmax(df['return_1y'])
+    # 성장성 — 3Y CAGR 우선, 없으면 1Y 수익률
+    growth_series = df['cagr_3y'].combine_first(df['return_1y'])
+
+    norm_growth = normalize_minmax(growth_series)
     norm_vol = normalize_minmax(df['volatility'])
+    norm_mdd = normalize_minmax(df['mdd'])
     norm_div = normalize_minmax(df['dividend_yield'])
     norm_ter = normalize_minmax(df['ter'])
 
+    stability_score = ((100 - norm_vol) + (100 - norm_mdd)) / 2
+
     base_score = (
-        norm_ret * w_g
-        + (100 - norm_vol) * w_s
+        norm_growth * w_g
+        + stability_score * w_s
         + norm_div * w_d
         - norm_ter * 0.2
     )
 
-    if apply_sector_bonus:
-        bonus = df['name'].apply(calculate_sector_bonus)
-    else:
-        bonus = pd.Series(0, index=df.index)
+    # 키워드 가산점
+    keyword_bonus = (
+        df['name'].apply(calculate_sector_bonus)
+        if apply_keyword_bonus
+        else pd.Series(0, index=df.index)
+    )
 
-    df['sector_bonus'] = bonus.astype(int)
-    df['final_score'] = base_score + bonus
+    # 섹터 전망 가산점: (전망 - 3) × outlook_weight
+    if apply_outlook:
+        outlook_score = df['sector'].map(sector_outlook).fillna(3)
+        outlook_bonus = (outlook_score - 3) * outlook_weight
+    else:
+        outlook_score = pd.Series(3, index=df.index)
+        outlook_bonus = pd.Series(0, index=df.index)
+
+    df['growth_metric'] = growth_series
+    df['stability_score'] = stability_score
+    df['keyword_bonus'] = keyword_bonus.astype(int)
+    df['outlook_score'] = outlook_score.astype(int)
+    df['outlook_bonus'] = outlook_bonus.astype(float)
+    df['final_score'] = base_score + keyword_bonus + outlook_bonus
     return df
 
 
@@ -236,11 +343,16 @@ def format_for_display(df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame()
     out['종목명'] = df['name']
     out['종목코드'] = df['symbol']
-    out['1년 수익률(%)'] = df['return_1y'].map(_fmt)
+    out['섹터'] = df['sector']
+    out['전망(1~5)'] = df['outlook_score']
+    out['3Y CAGR(%)'] = df['cagr_3y'].map(_fmt)
+    out['1Y 수익률(%)'] = df['return_1y'].map(_fmt)
     out['변동성(%)'] = df['volatility'].map(_fmt)
+    out['MDD(%)'] = df['mdd'].map(_fmt)
     out['총보수(%)'] = df['ter'].map(_fmt)
     out['배당률(%)'] = df['dividend_yield'].map(_fmt)
-    out['가산점'] = df['sector_bonus'].astype(int)
+    out['키워드'] = df['keyword_bonus'].astype(int)
+    out['전망가산'] = df['outlook_bonus'].map(lambda x: f"{x:+.1f}")
     out['최종 스코어'] = df['final_score'].map(lambda x: f"{x:.2f}")
     out['네이버금융'] = df['symbol'].map(
         lambda s: f"https://finance.naver.com/item/main.naver?code={s}"
@@ -252,21 +364,44 @@ def render_sidebar() -> dict:
     """사이드바 컨트롤을 렌더링하고 사용자 설정값을 반환한다."""
     st.sidebar.header("⚙️ 분석 설정")
 
-    st.sidebar.subheader("가중치")
-    w_growth = st.sidebar.slider("성장성 중심", 0.0, 1.0, 0.5, 0.05)
-    w_stability = st.sidebar.slider("안정성 중심", 0.0, 1.0, 0.3, 0.05)
-    w_dividend = st.sidebar.slider("배당 중심", 0.0, 1.0, 0.2, 0.05)
-    st.sidebar.caption(f"세 슬라이더 합으로 정규화 (현재 합={w_growth + w_stability + w_dividend:.2f})")
+    st.sidebar.subheader("가중치 (성장성/안정성/배당)")
+    w_growth = st.sidebar.slider("성장성 (3Y CAGR)", 0.0, 1.0, 0.4, 0.05)
+    w_stability = st.sidebar.slider("안정성 (변동성+MDD)", 0.0, 1.0, 0.4, 0.05)
+    w_dividend = st.sidebar.slider("배당", 0.0, 1.0, 0.2, 0.05)
+    st.sidebar.caption(f"합 = {w_growth + w_stability + w_dividend:.2f} (자동 정규화)")
 
-    st.sidebar.subheader("필터 / 옵션")
+    st.sidebar.subheader("필터")
     exclude_pension = st.sidebar.checkbox(
         "연금계좌 매수 불가 종목 제외 (레버리지/인버스/선물/합성/2X 등)",
         value=True,
     )
-    apply_bonus = st.sidebar.checkbox(
-        "2026년 주도 섹터 가산점 적용 (HBM/AI/반도체/원자력/SMR/방산 등)",
-        value=True,
+
+    st.sidebar.subheader("키워드 가산점")
+    apply_keyword_bonus = st.sidebar.checkbox(
+        "2026년 주도 키워드 가산점 (HBM/AI/원전/방산 등) +5/매칭, 최대 +15",
+        value=False,
+        help="섹터 전망과 중복될 수 있어 기본값 OFF",
     )
+
+    st.sidebar.subheader("📈 섹터별 3~4년 전망")
+    apply_outlook = st.sidebar.checkbox(
+        "섹터 전망 가중치 적용",
+        value=True,
+        help="각 섹터의 향후 3~4년 전망을 1(약세)~5(강세)로 입력하면 스코어에 반영",
+    )
+    outlook_weight = st.sidebar.slider(
+        "섹터 전망 영향력",
+        0, 30, 12, 1,
+        help="(전망점수 - 3) × 영향력 만큼 점수에 가감. 0이면 전망 무력화.",
+    )
+
+    sector_outlook: dict[str, int] = {}
+    with st.sidebar.expander("섹터별 전망 점수 조정", expanded=False):
+        st.caption("1=매우 부정, 3=중립, 5=매우 긍정. 디폴트는 시장 컨센서스 기반.")
+        for sector, default in DEFAULT_SECTOR_OUTLOOK.items():
+            sector_outlook[sector] = st.slider(
+                sector, 1, 5, default, 1, key=f"outlook_{sector}"
+            )
 
     st.sidebar.subheader("데이터")
     if st.sidebar.button("🔄 데이터 새로고침"):
@@ -278,7 +413,10 @@ def render_sidebar() -> dict:
         'w_stability': w_stability,
         'w_dividend': w_dividend,
         'exclude_pension': exclude_pension,
-        'apply_bonus': apply_bonus,
+        'apply_keyword_bonus': apply_keyword_bonus,
+        'apply_outlook': apply_outlook,
+        'outlook_weight': outlook_weight,
+        'sector_outlook': sector_outlook,
     }
 
 
@@ -290,7 +428,10 @@ def main():
         layout="wide",
     )
     st.title("📊 한국 ETF 연금계좌 추천")
-    st.caption("KRX 전체 ETF를 전수 조사하여 연금계좌에 최적인 종목을 스코어링합니다.")
+    st.caption(
+        "KRX 전체 ETF를 전수 조사 → 3Y CAGR·MDD·섹터 전망 기반 스코어링. "
+        "장기 보유에 적합한 후보를 위로 정렬합니다."
+    )
 
     cfg = render_sidebar()
 
@@ -308,12 +449,14 @@ def main():
     df['dividend_yield'] = df['symbol'].map(
         lambda s: ter_map.get(s, {}).get('dividend_yield', np.nan)
     )
+    df['sector'] = df['name'].apply(classify_sector)
 
     if cfg['exclude_pension']:
         mask = ~df['name'].apply(is_excluded_for_pension)
         df = df[mask].reset_index(drop=True)
 
-    df = df.dropna(subset=['return_1y']).reset_index(drop=True)
+    # 성장성 지표가 둘 다 없으면 분석 불가
+    df = df.dropna(subset=['return_1y', 'cagr_3y'], how='all').reset_index(drop=True)
     filtered_count = len(df)
 
     if df.empty:
@@ -323,13 +466,15 @@ def main():
     scored = compute_scores(
         df,
         cfg['w_growth'], cfg['w_stability'], cfg['w_dividend'],
-        cfg['apply_bonus'],
+        cfg['apply_keyword_bonus'],
+        cfg['apply_outlook'], cfg['sector_outlook'], cfg['outlook_weight'],
     )
     scored = scored.sort_values('final_score', ascending=False).reset_index(drop=True)
 
-    col1, col2 = st.columns(2)
+    col1, col2, col3 = st.columns(3)
     col1.metric("전체 ETF 개수", total_count)
-    col2.metric("필터링 후 분석 대상", filtered_count)
+    col2.metric("분석 대상 (필터링 후)", filtered_count)
+    col3.metric("섹터 수", scored['sector'].nunique())
 
     st.subheader("🏆 상위 10개 ETF")
     top10 = scored.head(10)
@@ -337,16 +482,36 @@ def main():
         top10,
         x='name',
         y='final_score',
-        color='return_1y',
-        color_continuous_scale='RdYlGn',
+        color='sector',
+        hover_data=['cagr_3y', 'mdd', 'volatility', 'outlook_score'],
         labels={
             'name': '종목명',
             'final_score': '최종 스코어',
-            'return_1y': '1년 수익률(%)',
+            'sector': '섹터',
+            'cagr_3y': '3Y CAGR(%)',
+            'mdd': 'MDD(%)',
+            'volatility': '변동성(%)',
+            'outlook_score': '섹터 전망',
         },
     )
-    fig.update_layout(xaxis_tickangle=-30, height=500, margin=dict(t=20))
+    fig.update_layout(xaxis_tickangle=-30, height=520, margin=dict(t=20))
     st.plotly_chart(fig, use_container_width=True)
+
+    st.subheader("📊 섹터별 분포 (필터링 후)")
+    sector_summary = (
+        scored.groupby('sector')
+        .agg(
+            count=('symbol', 'count'),
+            avg_cagr=('cagr_3y', 'mean'),
+            avg_mdd=('mdd', 'mean'),
+            avg_score=('final_score', 'mean'),
+        )
+        .round(2)
+        .sort_values('avg_score', ascending=False)
+        .reset_index()
+    )
+    sector_summary.columns = ['섹터', '종목 수', '평균 3Y CAGR(%)', '평균 MDD(%)', '평균 스코어']
+    st.dataframe(sector_summary, use_container_width=True, hide_index=True)
 
     st.subheader("📋 상세 데이터 (스코어 내림차순)")
     display_df = format_for_display(scored)
@@ -364,12 +529,32 @@ def main():
     with st.expander("ℹ️ 스코어링 로직 설명"):
         st.markdown(
             """
-- **정규화**: 1년 수익률·변동성·총보수·분배금률을 0~100 min-max 정규화
-- **기본 공식**: `Score = 정규화수익률·w_g + (100 - 정규화변동성)·w_s + 정규화배당·w_d - 정규화총보수·0.2`
-- **가중치**: 사이드바에서 조절. 세 슬라이더 합으로 나눠 합이 1이 되도록 정규화됨
-- **가산점**: 종목명에 2026년 주도 섹터 키워드 매칭 시 +5점, 최대 +15점
-- **연금계좌 필터**: 레버리지/인버스/선물/합성/곱버스/2X 키워드 포함 종목 제외
-- **데이터 N/A**: 외부 크롤링 실패 시 'N/A'로 표기, 스코어 계산 시에는 0으로 대체
+**1) 정규화** — 모든 지표는 0~100 min-max 정규화 (NaN → 0).
+
+**2) 기본 스코어**
+```
+score = 정규화 3Y CAGR · w_growth
+      + ((100 - 정규화 변동성) + (100 - 정규화 MDD)) / 2 · w_stability
+      + 정규화 배당률 · w_dividend
+      - 정규화 총보수 · 0.2
+```
+- 3Y CAGR이 없으면 1Y 수익률로 폴백
+- 안정성은 변동성과 MDD를 동시 반영 (큰 낙폭 = 페널티)
+
+**3) 섹터 전망 가산점**
+```
++ (전망점수 - 3) × outlook_weight
+```
+- 전망 5 → +(5-3)×weight, 전망 1 → -(2)×weight
+- 사용자가 사이드바에서 섹터별 전망 점수(1~5) 직접 조정
+
+**4) 키워드 가산점 (옵션)**
+- 종목명에 'HBM/AI/SMR/방산' 등 키워드 매칭 시 +5/매칭, 최대 +15
+- 섹터 전망과 중복 효과가 있어 기본값 OFF
+
+**5) 연금계좌 필터** — 레버리지/인버스/선물/합성 종목 자동 제외
+
+**중요**: 이 스코어는 매수 추천이 아니며, 본인 판단·책임 하에 활용하세요.
             """
         )
 
